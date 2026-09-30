@@ -20,7 +20,7 @@ def judge_agent_output(
     agent_a_report: dict,
     ground_truth: dict,
     max_attempts: int = 3
-) -> dict:  
+) -> tuple[dict, int]:  
     prompt = f"""
     You are evaluating the quality of a code-analysis agent.
     Compare Agent A's report against the ground truth.
@@ -71,8 +71,8 @@ def judge_agent_output(
             }],
         )
 
-    return request_json(request_judgment, max_attempts=max_attempts)
-
+    result, retry_count = request_json(request_judgment, max_attempts=max_attempts)
+    return result, retry_count
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
@@ -92,7 +92,7 @@ if __name__ == "__main__":
             f"Invalid JSON in input file at line {error.lineno}, column {error.colno}: {error.msg}"
         ) from error
 
-    result = judge_agent_output(agent_a_report, ground_truth)
+    result, retry_count = judge_agent_output(agent_a_report, ground_truth)
     print(json.dumps(result, indent=2))
 
 

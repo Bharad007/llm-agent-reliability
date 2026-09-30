@@ -20,7 +20,7 @@ def request_json(
     request: Callable[[], Any],
     max_attempts: int = 3,
     retry_delay_seconds: float = 1.0,
-) -> dict:
+) -> tuple[dict, int]:
     last_raw_output = None
     last_error = None
 
@@ -49,7 +49,7 @@ def request_json(
             parsed = json.loads(extract_json(raw_output))
             if not isinstance(parsed, dict):
                 raise ValueError("Expected a JSON object")
-            return parsed
+            return parsed, attempt + 1
         except (json.JSONDecodeError, ValueError):
             continue
 
@@ -57,4 +57,4 @@ def request_json(
         "error": f"Failed after {max_attempts} attempts.",
         "last_raw_output": last_raw_output,
         "last_api_error": last_error,
-    }
+    }, max_attempts
