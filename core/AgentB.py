@@ -20,7 +20,19 @@ def judge_agent_output(
     agent_a_report: dict,
     ground_truth: dict,
     max_attempts: int = 3
-) -> tuple[dict, int]:  
+) -> dict:  
+    # if os.getenv("FORCE_REVISE") == "true":
+    #     return {
+    #         "result": {
+    #             "correctness_score": 1,
+    #             "completeness_score": 1,
+    #             "verdict": "revise",
+    #             "feedback": "Forced revision due to FORCE_REVISE environment variable being set to true."
+    #         },
+    #         "attempts": 1,
+    #         "usage": {"input_tokens": 0, "output_tokens": 0},
+    #     }    
+    
     prompt = f"""
     You are evaluating the quality of a code-analysis agent.
     Compare Agent A's report against the ground truth.
@@ -71,8 +83,7 @@ def judge_agent_output(
             }],
         )
 
-    result, retry_count = request_json(request_judgment, max_attempts=max_attempts)
-    return result, retry_count
+    return request_json(request_judgment, max_attempts=max_attempts)
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
@@ -92,7 +103,7 @@ if __name__ == "__main__":
             f"Invalid JSON in input file at line {error.lineno}, column {error.colno}: {error.msg}"
         ) from error
 
-    result, retry_count = judge_agent_output(agent_a_report, ground_truth)
-    print(json.dumps(result, indent=2))
+    outcome = judge_agent_output(agent_a_report, ground_truth)
+    print(json.dumps(outcome, indent=2))
 
 

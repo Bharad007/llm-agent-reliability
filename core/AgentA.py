@@ -13,7 +13,7 @@ if not api_key:
 
 client = anthropic.Anthropic(api_key=api_key)
 
-def agentic_code_evaluation(code_str: str, max_attempts: int = 3, feedback: str | None = None) -> tuple[dict, int]:
+def agentic_code_evaluation(code_str: str, max_attempts: int = 3, feedback: str | None = None) -> dict:
     feedback_section = f"""
                 Previous reviewer feedback:
                 {feedback}
@@ -64,8 +64,7 @@ def agentic_code_evaluation(code_str: str, max_attempts: int = 3, feedback: str 
                 }
             ]   
         )
-    result, retry_count = request_json(request_analysis, max_attempts=max_attempts)
-    return result, retry_count
+    return request_json(request_analysis, max_attempts=max_attempts)
 
 if __name__ == "__main__":
     if len(sys.argv) not in {2, 3}:
@@ -77,9 +76,9 @@ if __name__ == "__main__":
     with open(file_path, "r", encoding="utf-8") as file:
         source_code = file.read()
 
-    result, retry_count = agentic_code_evaluation(source_code)
+    outcome = agentic_code_evaluation(source_code)
     if len(sys.argv) == 3:
         with open(sys.argv[2], "w", encoding="utf-8") as file:
-            json.dump(result, file, indent=2)
+            json.dump(outcome, file, indent=2)
     else:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(outcome, indent=2))
