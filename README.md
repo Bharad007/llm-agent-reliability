@@ -25,6 +25,8 @@ The project aims to test whether an LLM-based reviewer can:
 - `core/llm_json.py` — shared JSON parsing, markdown-fence stripping, retry helper (handles malformed output and transient API errors), and token/cost tracking constants
 - `core/logger.py` — structured per-run logging: builds up a run log across iterations and writes it to disk as JSON when the run finishes
 - `core/main.py` — orchestration loop, including stalled-loop detection and cost-ceiling enforcement
+- `core/app.py` — FastAPI demo service wrapping the loop in an async job-start/poll API (see Deployment section below)
+- `requirements.txt` — exact project dependencies, generated via `pip freeze`
 - `ground_truth.json` — expected review data for benchmarking, one entry per snippet
 - `ground_truth_test_stall.json` — test-only ground truth containing a deliberately fictional bug, used to exercise stall detection and feedback-fabrication testing
 - `snippets/scraper_001.js` — sample code used for evaluation (Express/Node.js API wrapper with 5 known bugs)
@@ -136,22 +138,6 @@ Rather than comparing Agent A's raw text output across iterations (unreliable, s
 ### Counting every attempt toward cost, not just successful ones
 A failed or retried call still consumes real tokens — the model still processes input and generates output even when that output turns out malformed. `llm_json.py` accumulates token usage across every attempt within a call, not just the final successful one, so the cost ceiling reflects actual spend even in a run that needed several retries to get valid output.
 
-## Local setup
-
-1. Create a virtual environment.
-2. Install the required Python packages.
-3. Add your Anthropic API key to `.env`:
-
-```env
-ANTHROPIC_API_KEY=your_key_here
-```
-
-4. Run the loop:
-
-```bash
-python core/main.py
-```
-
 ## Example run
 
 ```bash
@@ -185,6 +171,60 @@ An LLM can follow the surface form of an instruction — such as writing text th
 
 - Strip specific bug descriptions from Agent B's feedback so Agent A must re-analyze the code independently, rather than being told what is supposedly missing. This may reduce anchoring but also makes legitimate missed issues harder to guide Agent A toward, since feedback becomes less actionable.
 - Require line-level source citations for each claimed bug and verify those citations programmatically against the actual source file. This would add an external, model-independent check rather than relying on the model's own assertion that it verified a claim.
+
+## Deployment: FastAPI demo service
+
+`core/app.py` wraps the review loop in a small FastAPI service with two endpoints, following an asynchronous job pattern rather than a direct synchronous response.
+
+- `POST /review` — accepts `{"snippet_id": "..."}`, validates it against a fixed list of known, ground-truth-backed snippets, generates a UUID job ID, and starts `run_review_loop` on a background thread. Returns `{"job_id": ..., "status": "processing"}` immediately, without waiting for the loop to finish.
+- `GET /runs/{job_id}` — returns the current state of a job: `"processing"` while the background thread is still running, or `"done"` (with the full result, matching `run_review_loop`'s normal output) once it finishes. A failed run reports `"status": "failed"` with the error, rather than crashing silently in the background.
+- `GET /` — a landing route listing available endpoints and known snippets.
+
+Interactive testing is available via FastAPI's auto-generated Swagger UI at `/docs` once the server is running.
+
+### Why the API only serves known snippets, not arbitrary submitted code
+
+This system's value comes from grading Agent A's output against hand-verified ground truth — without that, Agent B would fall back to an ungrounded LLM-judge, which is exactly the weaker, unverifiable design this project was built to avoid (see "Why ground-truth grading" above). Ground truth only exists for snippets that have been manually sourced and verified; it cannot be generated for arbitrary code a caller submits. Rather than silently degrading to ungrounded judging for unknown code, the API restricts requests to a fixed set of known `snippet_id`s. This makes the deployed service a demonstration and evaluation surface for the system's methodology, not a general-purpose "review any code" product — a deliberate scope decision, not an oversight. A real product offering unrestricted code review would need a fundamentally different grading strategy for unknown code, which is out of scope here.
+
+### Why async instead of a direct synchronous response
+
+A full review loop (up to 3 iterations, 2 LLM calls each) can take anywhere from ~5 to 30+ seconds. A synchronous endpoint would hold the caller's connection open for that entire duration. Given this is a demo/evaluation surface rather than a product under real concurrent load, a synchronous response would have been simpler to build and sufficient for the actual usage pattern. Async was chosen anyway as a deliberate portfolio decision: job-start-then-poll is the pattern most real production LLM-backed services use (batch and async APIs are standard for long-running model calls), and demonstrating it — background execution via a worker thread, shared in-memory job state, a polling endpoint — is more representative of production system design than a simpler synchronous call would be.
+
+### Known limitations of the current deployment
+
+- **In-memory job store**: `jobs` is a plain Python dictionary living in the server process's memory. Restarting the server clears all job history, including finished ones. A production version would back this with a database or a proper job queue (e.g. Redis, Celery) so job state survives restarts and can be shared across multiple server instances.
+- **Background threads, not a task queue**: jobs run on plain Python threads started per-request. This is sufficient for low, demo-level request volume, but does not provide the retry, prioritization, or resource-limiting guarantees a real task queue would. Because `run_review_loop`'s own LLM calls are blocking (synchronous), running them on a separate thread rather than directly in the request handler is what keeps the FastAPI server responsive to other requests (including polling) while a job is in progress.
+- **No authentication or rate limiting**: the API is open to any caller who can reach it. Fine for a local/demo deployment, not suitable for a public-facing service without adding both.
+
+## Local setup
+
+1. Create a virtual environment.
+2. Install dependencies — see `requirements.txt` for exact versions (generated via `pip freeze`):
+
+```bash
+pip install -r requirements.txt
+```
+
+3. Add your Anthropic API key to `.env`:
+
+```env
+ANTHROPIC_API_KEY=your_key_here
+```
+
+4. Run the CLI loop:
+
+```bash
+python core/main.py
+```
+
+To run the FastAPI demo service instead of the CLI:
+
+```bash
+cd core
+uvicorn app:app --reload
+```
+
+Then visit `http://127.0.0.1:8000/docs` for interactive testing.
 
 ## Commit history and functionality
 
