@@ -27,9 +27,33 @@ def run_review_loop(code_str: str, ground_truth: dict, snippet_id: str) -> dict:
         a_result = a_outcome["result"]
         total_cost += calc_cost(a_outcome["usage"])
 
+        if "error" in a_result:
+            log_iteration(run_log, iteration, a_result, a_outcome["attempts"], {}, 0)
+            finish_run_log(run_log, "agent_a_failed")
+            return {
+                "status": "agent_a_failed",
+                "iterations": iteration,
+                "total_cost": total_cost,
+                "agent_a_report": a_result,
+                "agent_b_review": None,
+                "iterations_log": run_log["iterations"],
+            }
+
         b_outcome = judge_agent_output(a_result, ground_truth)
         b_result = b_outcome["result"]
         total_cost += calc_cost(b_outcome["usage"])
+
+        if "error" in b_result:
+            log_iteration(run_log, iteration, a_result, a_outcome["attempts"], b_result, b_outcome["attempts"])
+            finish_run_log(run_log, "agent_b_failed")
+            return {
+                "status": "agent_b_failed",
+                "iterations": iteration,
+                "total_cost": total_cost,
+                "agent_a_report": a_result,
+                "agent_b_review": b_result,
+                "iterations_log": run_log["iterations"],
+            }
 
         print(f"Iteration {iteration}: verdict={b_result.get('verdict')}, running_cost=${total_cost:.4f}")
 
@@ -43,12 +67,13 @@ def run_review_loop(code_str: str, ground_truth: dict, snippet_id: str) -> dict:
                 "total_cost": total_cost,
                 "agent_a_report": a_result,
                 "agent_b_review": b_result,
+                "iterations_log": run_log["iterations"],
             }
 
         if total_cost >= MAX_COST_PER_RUN:
             finish_run_log(run_log, "budget_exceeded")
             return {"status": "budget_exceeded", "iterations": iteration, "total_cost": total_cost,
-                    "agent_a_report": a_result, "agent_b_review": b_result}
+                    "agent_a_report": a_result, "agent_b_review": b_result, "iterations_log": run_log["iterations"]}
         
         current_scores = (b_result.get("correctness_score", 0), b_result.get("completeness_score", 0))
         if prev_scores is not None and current_scores <= prev_scores:
@@ -59,6 +84,7 @@ def run_review_loop(code_str: str, ground_truth: dict, snippet_id: str) -> dict:
                 "total_cost": total_cost,
                 "agent_a_report": a_result,
                 "agent_b_review": b_result,
+                "iterations_log": run_log["iterations"],
             }
 
         prev_scores = current_scores
@@ -71,6 +97,7 @@ def run_review_loop(code_str: str, ground_truth: dict, snippet_id: str) -> dict:
         "total_cost": total_cost,
         "agent_a_report": a_result,
         "agent_b_review": b_result,
+        "iterations_log": run_log["iterations"],
     }
 
 
