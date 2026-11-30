@@ -12,12 +12,44 @@ MAX_COST_PER_RUN = 0.35
 
 def extract_json(raw_text: str) -> str:
     text = raw_text.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        lines = lines[1:] if lines and lines[0].startswith("```") else lines
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
+
+    # 1. Check fenced code blocks anywhere in the response (preferring ```json / ```).
+    lines = text.splitlines()
+    fenced_blocks: list[str] = []
+    index = 0
+    while index < len(lines):
+        opening = lines[index].strip()
+        if opening.startswith("```"):
+            language = opening[3:].strip().lower()
+            index += 1
+            block_lines: list[str] = []
+            while index < len(lines) and not lines[index].strip().startswith("```"):
+                block_lines.append(lines[index])
+                index += 1
+            if language in ("", "json"):
+                fenced_blocks.append("\n".join(block_lines).strip())
+        index += 1
+
+    for candidate in fenced_blocks:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return candidate
+        except json.JSONDecodeError:
+            continue
+
+    # 2. Fall back to scanning each '{' for the first valid JSON object.
+    decoder = json.JSONDecoder()
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            parsed, end = decoder.raw_decode(text, pos)
+            if isinstance(parsed, dict):
+                return text[pos:end]
+        except json.JSONDecodeError:
+            pass
+        pos = text.find("{", pos + 1)
+
     return text
 
 
@@ -75,4 +107,4 @@ def request_json(
         },
         "attempts": max_attempts,
         "usage": {"input_tokens": total_input_tokens, "output_tokens": total_output_tokens},
-    } 
+    }

@@ -1,9 +1,12 @@
 import json
 import os
 from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_LOG_DIR = str(Path(__file__).resolve().parent / "logs")
 
 
-def start_run_log(snippet_id: str, log_dir: str = "logs") -> dict:
+def start_run_log(snippet_id: str, log_dir: str = DEFAULT_LOG_DIR) -> dict:
     """Call once at the start of a run. Returns a log object to build up."""
     os.makedirs(log_dir, exist_ok=True)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")

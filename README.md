@@ -22,17 +22,23 @@ The project aims to test whether an LLM-based reviewer can:
 
 - `core/AgentA.py` — code review agent
 - `core/AgentB.py` — judge agent
-- `core/llm_json.py` — shared JSON parsing, markdown-fence stripping, retry helper (handles malformed output and transient API errors), and token/cost tracking constants
-- `core/logger.py` — structured per-run logging: builds up a run log across iterations and writes it to disk as JSON when the run finishes
-- `core/main.py` — orchestration loop, including stalled-loop detection and cost-ceiling enforcement
-- `core/app.py` — FastAPI demo service wrapping the loop in an async job-start/poll API (see Deployment section below)
-- `requirements.txt` — exact project dependencies, generated via `pip freeze`
-- `ground_truth.json` — expected review data for benchmarking, one entry per snippet
-- `ground_truth_test_stall.json` — test-only ground truth containing a deliberately fictional bug, used to exercise stall detection and feedback-fabrication testing
-- `snippets/scraper_001.js` — sample code used for evaluation (Express/Node.js API wrapper with 5 known bugs)
-- `snippets/split_001.py` — sample code used for evaluation (Python string-split function with 1-2 known bugs, depending on ground truth file used)
-- `logs/` — one JSON file per run, written automatically; not intended to be committed to source control
-- `.env` — local environment secrets, such as the Anthropic API key
+- `core/llm_json.py` — shared JSON extraction, retries, API-error handling, and token/cost tracking
+- `core/logger.py` — structured per-run logging with a location-independent default under `core/logs/`
+- `core/main.py` — orchestration loop, revision feedback, stall detection, and budget enforcement
+- `core/app.py` — FastAPI demo service with asynchronous job start-and-poll endpoints
+- `core/run_benchmark.py` — resumable benchmark runner across repeated ground-truth cases
+- `core/score_runs.py` — blind post-hoc scorer for Agent A reports
+- `core/peek.py` — CLI side-by-side report inspector
+- `core/analyze_results.py` — aggregation of run and scorer metrics
+- `requirements.txt` — project dependencies
+- `ground_truth.json` — `16` benchmark entries: `2` real, `10` mutants, and `4` clean snippets
+- `ground_truth_test_stall.json` — test-only fictional bug used to exercise stall detection
+- `snippets/` — evaluation source files
+- `results/` — `raw_runs.jsonl` benchmark output and `scores.jsonl` scorer output
+- `scorer_human_validation.csv` — 19 substantive claims labeled for human/scorer agreement review
+- `core/logs/` — per-run JSON logs
+- `.gitignore` — excludes local environments, caches, logs, and generated benchmark artifacts
+- `.env` — local API credentials; never commit this file
 
 ## High-level architecture
 
@@ -88,15 +94,17 @@ It compares Agent A's output to the expected results in `ground_truth.json` and 
 
 ## Shared helper: `core/llm_json.py`
 
-This file prevents common LLM and API reliability issues, and tracks usage for cost control:
+This module provides one shared reliability layer for Agent A, Agent B, and the scorer:
 
-- strips markdown fences like \`\`\`json ... \`\`\`
-- tries to parse JSON safely
-- retries failed responses up to a limit
-- separately catches and retries API-level errors (connection errors, rate limits, timeouts, server errors) with a short delay between attempts
-- accumulates real input/output token usage (from the API's own `usage` field) across every attempt in a call, including failed and retried ones, not just the final successful attempt
-- returns a single structured result for every call: `{"result": ..., "attempts": N, "usage": {"input_tokens": ..., "output_tokens": ...}}`, so callers always know what was produced, how many tries it took, and what it cost — whether the call ultimately succeeded or exhausted its retries
-- returns a clear, structured error object within `result` — distinguishing a raw-output parsing failure from an API-level failure — when retries are exhausted
+- extracts an object from a direct response, a JSON/blank Markdown fence, or an unfenced response containing surrounding prose
+- validates that extracted text is a JSON object
+- retries malformed or truncated model output
+- retries connection, timeout, rate-limit, and API-status failures
+- accumulates input/output token usage across every attempt
+- returns structured usage and attempt metadata with both successful and exhausted results
+- reduces API and formatting failures to explicit structured outcomes instead of uncaught exceptions
+
+The current `extract_json()` implementation checks valid JSON and blank/`json` fenced blocks first. When no complete fenced object is found, it uses `json.JSONDecoder.raw_decode()` at every opening brace to locate the first valid JSON object in surrounding text.
 
 This makes both agents more resilient to malformed model output and transient infrastructure failures, keeps the two failure classes distinguishable in the output rather than collapsed into one generic error, and gives the orchestration loop the real data it needs to enforce a cost ceiling.
 
@@ -111,7 +119,7 @@ Every call made by either agent returns real token usage reported by the Anthrop
 
 ## Logging: `core/logger.py`
 
-Every run produces a single JSON log file under `logs/`, named `run_<timestamp>_<snippet_id>.json`, containing:
+Every run produces a single JSON log file under `core/logs/`, named `run_<timestamp>_<snippet_id>.json`, containing:
 
 - `run_id`, `snippet_id`, final `status`
 - one entry per iteration, each with: iteration number, timestamp, Agent A's full response, how many attempts Agent A's call took, Agent B's full review, and how many attempts Agent B's call took
@@ -138,10 +146,26 @@ Rather than comparing Agent A's raw text output across iterations (unreliable, s
 ### Counting every attempt toward cost, not just successful ones
 A failed or retried call still consumes real tokens — the model still processes input and generates output even when that output turns out malformed. `llm_json.py` accumulates token usage across every attempt within a call, not just the final successful one, so the cost ceiling reflects actual spend even in a run that needed several retries to get valid output.
 
+## Recent implementation changes
+
+The benchmark and reliability tooling has been expanded beyond the original review loop:
+
+- **Benchmark runner:** `core/run_benchmark.py` now loads selected cases, performs repeated runs, skips completed `(case_id, rep)` pairs, records infrastructure-failure statuses, and applies a session budget and consecutive-crash limit.
+- **Blind scoring:** `core/score_runs.py` scores each iteration independently and resumably, with strict output validation and three claim labels: `matches_known_bug`, `valid_extra`, and `incorrect`.
+- **Human audit:** `scorer_human_validation.csv` provides a 19-claim manual audit subset with labels and source-grounded reasons.
+- **Result aggregation:** `core/analyze_results.py` computes single-pass and final-loop recall, claim distributions, clean-code false-alarm behavior, Judge-vs-Scorer disagreements, and scorer telemetry.
+- **Report inspection:** `core/peek.py` displays source code, ground-truth bugs, Agent A claims, and scorer decisions side by side.
+- **JSON resilience:** `core/llm_json.py` now extracts valid fenced or unfenced JSON objects from model prose and retries malformed responses consistently.
+- **Location-independent logs:** `core/logger.py` writes run logs to `core/logs/` by default rather than depending on the process working directory.
+- **Revise test repair:** `test_revise.py` now resolves the `core/` modules directly and unwraps the structured result returned by Agent B.
+- **Agent B wording fix:** a typo in the false-positive/additional-finding prompt terminology was corrected.
+- **Ignore rules:** `.gitignore` now excludes `.venv/`, Python caches, local log directories, and other generated artifacts.
+
 ## Example run
 
 ```bash
-python core/main.py
+cd core
+python main.py
 ```
 
 The program prints iteration details — including running cost — and ultimately returns a final result with a `status` field, one of:
@@ -151,7 +175,75 @@ The program prints iteration details — including running cost — and ultimate
 - `stalled` — Agent B's scores stopped improving across consecutive `revise` verdicts, and the loop exited early
 - `budget_exceeded` — cumulative run cost crossed `MAX_COST_PER_RUN` after a `revise` verdict, and the loop exited before starting another iteration
 
-A corresponding log file is written to `logs/` for every run regardless of outcome.
+A corresponding log file is written to `core/logs/` for every run regardless of outcome.
+
+## Benchmarking, blind scoring, and empirical results
+
+Execution and post-hoc scoring are separate by design:
+
+```mermaid
+flowchart LR
+    GT[ground_truth.json] --> RB[core/run_benchmark.py]
+    RB --> RAW[results/raw_runs.jsonl]
+    RAW --> SR[core/score_runs.py]
+    SR --> SC[results/scores.jsonl]
+    RAW --> AN[core/analyze_results.py]
+    SC --> AN
+    SC --> PK[core/peek.py]
+```
+
+### Corpus and run configuration
+
+- `16` snippets: `2` real, `10` mutants, and `4` clean implementations
+- `5` repetitions per case: `80` raw benchmark runs
+- Mutants cover off-by-one, operator swap, dropped checks, wrong variables, boundary errors, and API misuse
+- Metadata is removed before Agent B sees ground truth, so Agent B does not receive case kind or mutation type
+- Scoring receives source code, known bugs, and claims only; it does not receive Agent B's verdict or iteration number
+
+### Verified benchmark results
+
+The current `results/raw_runs.jsonl` and `results/scores.jsonl` contain:
+
+- `80/80` runs with status `approved`
+- `69` runs completed in iteration 1
+- `11` runs reached iteration 2
+- no run reached iteration 3
+- total Agent A/Agent B loop cost: `$1.0846`
+- mean cost: `$0.0136` per run
+- mean wall time: `12.3` seconds per run
+
+The blind scorer contains `91` unique scored reports:
+
+- known-bug recall: `79/80` (`98.75%`)
+- claim labels: `70` matched bugs, `52` valid extras, and `3` incorrect claims
+- clean iteration-1 reports: `11/20` contained at least one claim
+- clean final reports: `0/20` contained claims
+
+Final-iteration breakdown:
+
+| Case kind | Runs | Known-bug recall | Matches | Valid extras | Incorrect |
+|---|---:|---:|---:|---:|---:|
+| Clean | `20` | n/a | `0` | `0` | `0` |
+| Mutant | `50` | `50/50` (`100%`) | `50` | `10` | `3` |
+| Real | `10` | `29/30` (`96.7%`) | `20` | `24` | `0` |
+
+Run the verified aggregate locally:
+
+```bash
+python core/analyze_results.py
+```
+
+### Scorer behavior and human validation
+
+The judge and blind scorer showed distinct failure behavior:
+
+- Agent B approved one report that missed `scraper_001_bug_4`.
+- Agent B approved three reports containing claim `#1` on `mut_002`; the blind scorer, with source-code access, labeled those claims `incorrect`.
+- All `11` revise verdicts occurred on clean snippets, and they eliminated the iteration-1 extra claims in the final clean reports.
+
+Scoring initially accumulated failed JSON entries because model responses mixed explanatory prose with fenced JSON. The shared parser was hardened to handle fenced blocks and unfenced objects.
+
+`scorer_human_validation.csv` contains `19` rows: `8` matched-bug claims, `8` valid-extra claims, and `3` incorrect claims. It is labeled with human decisions and reasons. There are `19` substantive rows plus one trailing separator row in the latest CSV export; label agreement is `19/19` across the substantive rows. This is an AI-assisted manual spot check, not a large-scale independently replicated human study.
 
 ## Known limitation: feedback-induced fabrication
 
@@ -214,7 +306,24 @@ ANTHROPIC_API_KEY=your_key_here
 4. Run the CLI loop:
 
 ```bash
-python core/main.py
+cd core
+python main.py
+```
+
+To run the benchmark, scoring, or inspection tools:
+
+```bash
+cd core
+python run_benchmark.py --reps 5
+python score_runs.py --dry-run
+python score_runs.py
+python peek.py mut_002 1 1
+```
+
+From the repo root, you can aggregate metrics or audit the validation CSV:
+
+```bash
+python core/analyze_results.py
 ```
 
 To run the FastAPI demo service instead of the CLI:

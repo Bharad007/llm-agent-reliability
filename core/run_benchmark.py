@@ -33,6 +33,7 @@ from main import run_review_loop, PROJECT_ROOT
 META_FIELDS = {"kind", "mutation_type", "source", "language"}
 RESULTS_DIR = PROJECT_ROOT / "results"
 MAX_CONSECUTIVE_CRASHES = 3
+INFRA_FAILURES = {"agent_a_failed", "agent_b_failed", "crashed"}
 
 
 def load_cases(only=None):

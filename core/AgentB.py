@@ -47,8 +47,8 @@ def judge_agent_output(
     3. Feedback
         Explain which bugs were correctly identified, which were missed.
         Definitions - use these precisely, do not blend them:
-        - "False positive": a claim inn Agent A's report that is factually WRONG or NOt supported by the acutal code (e.g. a claim in Agent A's report that doesn't exist, or misdiagnosing the cause.)
-        - "Additional findging": a claim that IS accurate and supported by the code, but is not 
+        - "False positive": a claim in Agent A's report that is factually wrong or not supported by the actual code (e.g. a claim in Agent A's report that doesn't exist, or misdiagnoses the cause.)
+        - "Additional finding": a claim that IS accurate and supported by the code, but is not
           one of the ground-truth bugs (e.g. a valid code-quality or security observation outside 
           the known bug list). This is NOT a false positive and should not be penalized as one.
     
