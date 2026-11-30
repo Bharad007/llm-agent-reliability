@@ -355,6 +355,7 @@ This timeline uses commit subjects, dates, and abbreviated hashes from this repo
 | 2026-11-19 | `f8fdab0` — `Added additional test snippets` | Expanded the corpus with synthetic mutants and clean cases. |
 | 2026-11-19 | `0437678` — `Added loop patches and run_benchmark` | Added the repeated, resumable benchmark runner. |
 | 2026-11-30 | `a43d2f9` — `Add benchmark scoring and analysis pipeline` | Added blind scoring, report inspection, aggregate analysis, benchmark outputs, and scorer spot-check data. |
+| 2026-12-01 | `1976772` — `docs: clarify benchmark limitations and validate scorer audit` |
 
 ## Notes
 
