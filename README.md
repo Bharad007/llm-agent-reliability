@@ -4,7 +4,7 @@ This project explores a multi-agent workflow for evaluating code quality with LL
 
 - Agent A: a reviewer agent that reads source code and explains what it does, identifies likely bugs, and suggests fixes
 - Agent B: a judge agent that compares Agent A's review against a known-good ground truth and decides whether the review should be approved or revised
-- a shared JSON helper that strips markdown fences, retries malformed LLM responses, retries transient API-level errors, and tracks real token usage and cost per call
+- a shared JSON helper that extracts JSON objects from model responses (including Markdown fences and surrounding prose), retries malformed output and transient API failures, and tracks token usage and cost
 - a loop that sends feedback from Agent B back to Agent A for revision until the review is approved, a stall is detected, the per-run cost ceiling is exceeded, or the max iteration limit is reached
 - structured per-run logging that captures every iteration's full agent output, retry counts, and timestamps to disk
 
@@ -35,7 +35,7 @@ The project aims to test whether an LLM-based reviewer can:
 - `ground_truth_test_stall.json` — test-only fictional bug used to exercise stall detection
 - `snippets/` — evaluation source files
 - `results/` — `raw_runs.jsonl` benchmark output and `scores.jsonl` scorer output
-- `scorer_human_validation.csv` — 19 substantive claims labeled for human/scorer agreement review
+- `scorer_human_validation.csv` — 19-claim, scorer-stratified manual spot check; human labels were assigned without seeing scorer labels
 - `core/logs/` — per-run JSON logs
 - `.gitignore` — excludes local environments, caches, logs, and generated benchmark artifacts
 - `.env` — local API credentials; never commit this file
@@ -115,7 +115,7 @@ Every call made by either agent returns real token usage reported by the Anthrop
 - **Pricing constants** (`core/llm_json.py`): `INPUT_PRICE_PER_MTOK = 3.00`, `OUTPUT_PRICE_PER_MTOK = 15.00` (USD per million tokens, Claude Sonnet 4.6 rates at time of writing — output tokens cost 5x input tokens, since generation is more computationally expensive than reading the prompt).
 - **Ceiling**: `MAX_COST_PER_RUN = 0.35` — chosen by estimating a normal single-iteration run at roughly $0.02 and a worst-case multi-iteration run at roughly $0.10–0.20, then setting the ceiling comfortably above that so it does not trigger during ordinary operation but still catches genuine runaway behavior (e.g. an unexpected extra call, or a bug that bypasses the intended iteration cap).
 - **When the check happens**: after each iteration completes, before deciding whether to start another one. The system cannot know a call's exact cost until it returns, so it cannot refuse to make a call in advance — but it can and does refuse to start another iteration once the running total has crossed the ceiling, stopping the loop immediately as `budget_exceeded` rather than continuing to spend.
-- **Verified behavior**: tested by temporarily lowering `MAX_COST_PER_RUN` below a single iteration's real cost and forcing a `revise` verdict (via a test-only `FORCE_REVISE` environment variable check in `AgentB.py`); confirmed the loop correctly reported `budget_exceeded` and stopped after iteration 1 rather than proceeding to iteration 2.
+- **Earlier verification**: the budget-stop behavior was tested in an earlier revision by lowering `MAX_COST_PER_RUN` and forcing a `revise` verdict. The force-revise hook in `AgentB.py` is now commented out, and `run_benchmark.py` exits if `FORCE_REVISE` is set; it is not an active test mode in the current code.
 
 ## Logging: `core/logger.py`
 
@@ -146,21 +146,6 @@ Rather than comparing Agent A's raw text output across iterations (unreliable, s
 ### Counting every attempt toward cost, not just successful ones
 A failed or retried call still consumes real tokens — the model still processes input and generates output even when that output turns out malformed. `llm_json.py` accumulates token usage across every attempt within a call, not just the final successful one, so the cost ceiling reflects actual spend even in a run that needed several retries to get valid output.
 
-## Recent implementation changes
-
-The benchmark and reliability tooling has been expanded beyond the original review loop:
-
-- **Benchmark runner:** `core/run_benchmark.py` now loads selected cases, performs repeated runs, skips completed `(case_id, rep)` pairs, records infrastructure-failure statuses, and applies a session budget and consecutive-crash limit.
-- **Blind scoring:** `core/score_runs.py` scores each iteration independently and resumably, with strict output validation and three claim labels: `matches_known_bug`, `valid_extra`, and `incorrect`.
-- **Human audit:** `scorer_human_validation.csv` provides a 19-claim manual audit subset with labels and source-grounded reasons.
-- **Result aggregation:** `core/analyze_results.py` computes single-pass and final-loop recall, claim distributions, clean-code false-alarm behavior, Judge-vs-Scorer disagreements, and scorer telemetry.
-- **Report inspection:** `core/peek.py` displays source code, ground-truth bugs, Agent A claims, and scorer decisions side by side.
-- **JSON resilience:** `core/llm_json.py` now extracts valid fenced or unfenced JSON objects from model prose and retries malformed responses consistently.
-- **Location-independent logs:** `core/logger.py` writes run logs to `core/logs/` by default rather than depending on the process working directory.
-- **Revise test repair:** `test_revise.py` now resolves the `core/` modules directly and unwraps the structured result returned by Agent B.
-- **Agent B wording fix:** a typo in the false-positive/additional-finding prompt terminology was corrected.
-- **Ignore rules:** `.gitignore` now excludes `.venv/`, Python caches, local log directories, and other generated artifacts.
-
 ## Example run
 
 ```bash
@@ -174,6 +159,8 @@ The program prints iteration details — including running cost — and ultimate
 - `max_iterations_reached` — the loop hit its iteration cap without approval
 - `stalled` — Agent B's scores stopped improving across consecutive `revise` verdicts, and the loop exited early
 - `budget_exceeded` — cumulative run cost crossed `MAX_COST_PER_RUN` after a `revise` verdict, and the loop exited before starting another iteration
+- `agent_a_failed` / `agent_b_failed` — the corresponding agent exhausted its request retries or returned an error
+- `crashed` — benchmark-level status recorded when an unexpected exception escapes the review loop
 
 A corresponding log file is written to `core/logs/` for every run regardless of outcome.
 
@@ -199,6 +186,15 @@ flowchart LR
 - Mutants cover off-by-one, operator swap, dropped checks, wrong variables, boundary errors, and API misuse
 - Metadata is removed before Agent B sees ground truth, so Agent B does not receive case kind or mutation type
 - Scoring receives source code, known bugs, and claims only; it does not receive Agent B's verdict or iteration number
+- Agent A, Agent B, and the blind scorer all use Claude Sonnet 4.6; the scorer is blind to run context, but it is not an independent model-family evaluation and may share the same blind spots
+
+### What these results do and don't show
+
+The benchmark does **not** establish that the revision loop improves bug detection. All `60` runs containing known bugs (`50` mutant and `10` real-case runs) were approved on iteration 1. The only missed bug was `scraper_001_bug_4`, and Agent B approved that report without requesting a revision. All `11` revisions occurred on clean snippets. Consequently, single-pass and final known-bug recall are both `79/80` known-bug instances (`98.75%`): the loop was never tested on a report where Agent A missed a known bug and Agent B requested a correction.
+
+The clean-case result needs the same caution. Agent B receives the ground truth, including the empty known-bug lists for clean snippets, and uses that information to give revision feedback. The drop from `11/20` first-pass clean reports with claims to `0/20` final reports with claims is therefore a ground-truth-conditioned result, not independent evidence that revisions can safely remove false alarms in an unknown-code setting. This conditioning is related to the documented risk of feedback-induced fabrication.
+
+The corpus is small and mostly controlled: `10` of `16` cases are short synthetic Python mutants, and their docstrings state the intended behavior. The `98.75%` recall is a ceiling-effect result on this particular dataset; it should not be read as evidence of strong general-purpose code-review ability. The two real cases provide limited coverage of broader real-world code.
 
 ### Verified benchmark results
 
@@ -212,10 +208,11 @@ The current `results/raw_runs.jsonl` and `results/scores.jsonl` contain:
 - mean cost: `$0.0136` per run
 - mean wall time: `12.3` seconds per run
 
-The blind scorer contains `91` unique scored reports:
+The blind scorer contains `91` unique scored iteration reports. Across final-iteration reports, it evaluated `80` known-bug instances (not `80` benchmark runs):
 
-- known-bug recall: `79/80` (`98.75%`)
-- claim labels: `70` matched bugs, `52` valid extras, and `3` incorrect claims
+- known-bug instances found: `79/80` (`98.75%`)
+- iteration-1 claim labels: `70` matched bugs, `52` valid extras, and `3` incorrect claims (`125` claims)
+- final-iteration claim labels: `70` matched bugs, `34` valid extras, and `3` incorrect claims (`107` claims)
 - clean iteration-1 reports: `11/20` contained at least one claim
 - clean final reports: `0/20` contained claims
 
@@ -239,11 +236,13 @@ The judge and blind scorer showed distinct failure behavior:
 
 - Agent B approved one report that missed `scraper_001_bug_4`.
 - Agent B approved three reports containing claim `#1` on `mut_002`; the blind scorer, with source-code access, labeled those claims `incorrect`.
-- All `11` revise verdicts occurred on clean snippets, and they eliminated the iteration-1 extra claims in the final clean reports.
+- All `11` revise verdicts occurred on clean snippets. Their feedback was informed by ground truth, so the resulting reduction in claims is not independent evidence that the loop improves reviews generally.
 
 Scoring initially accumulated failed JSON entries because model responses mixed explanatory prose with fenced JSON. The shared parser was hardened to handle fenced blocks and unfenced objects.
 
-`scorer_human_validation.csv` contains `19` rows: `8` matched-bug claims, `8` valid-extra claims, and `3` incorrect claims. It is labeled with human decisions and reasons. There are `19` substantive rows plus one trailing separator row in the latest CSV export; label agreement is `19/19` across the substantive rows. This is an AI-assisted manual spot check, not a large-scale independently replicated human study.
+`scorer_human_validation.csv` contains a `19`-claim spot check: `8` scorer-labeled `matches_known_bug`, `8` `valid_extra`, and `3` `incorrect`. The sample was stratified by those scorer-label categories (seed `42`), so sample selection was scorer-informed and is not an unbiased random sample. The human labels were assigned independently without viewing the scorer labels, as a manual review of each claim against its source code and ground truth. Observed agreement was `19/19` (`100%`), but this small, stratified check cannot establish general scorer accuracy. For scale only, even `19/19` successes in a hypothetical independent random sample would have a two-sided exact 95% binomial lower bound of about `82%`; that interval does not formally apply to this stratified sample.
+
+One sampled item is borderline: `scraper_001-4-1-3` (case `scraper_001`, repetition `4`, iteration `1`, zero-based claim index `3`) was labeled `matches_known_bug` for bug 5. The claim identifies disclosure of the raw error object, but does not mention that `res.json(error)` also sends the default HTTP 200 status. The sample therefore includes this partial match, but its label should not be treated as an unambiguous exact match to every part of the ground-truth description.
 
 ## Known limitation: feedback-induced fabrication
 
@@ -320,7 +319,7 @@ python score_runs.py
 python peek.py mut_002 1 1
 ```
 
-From the repo root, you can aggregate metrics or audit the validation CSV:
+From the repo root, aggregate benchmark metrics with:
 
 ```bash
 python core/analyze_results.py
@@ -337,20 +336,25 @@ Then visit `http://127.0.0.1:8000/docs` for interactive testing.
 
 ## Commit history and functionality
 
-This timeline uses the commit subjects, dates, and abbreviated hashes from this repository's Git history.
+This timeline uses commit subjects, dates, and abbreviated hashes from this repository's Git history.
 
 | Date | Commit | Functionality |
 | --- | --- | --- |
 | 2026-09-21 | `7280a06` — `Basic framework` | Created the initial README. |
-| 2026-09-21 | `0265af4` — `Basic framework` | Added the initial Agent A and Agent B implementations, JSON helper, source examples, ground truth, and `.gitignore`. |
-| 2026-09-22 | `e4c08ab` — `Added multi-agent code review pipeline with judge loop` | Added the first orchestration loop and scraper snippet; Agent A was adjusted to accept judge feedback. |
-| 2026-09-23 | `1631e1e` — `Major Commit #1 refer to the README.md` | Reorganized the project into `core/` and `initial_testing/`, added the shared JSON helper and review loop under `core/`, and added a revision test. Also identified and fixed an inconsistency in Agent B's "false positive" terminology across runs, root-caused to an undefined term in the prompt; verified the fix produced consistent labeling across repeated runs on identical input. |
-| 2026-09-27 | `a4df96e` — `Added Snippet #2` | Updated the core runner and agent integration for the second evaluation snippet. |
+| 2026-09-21 | `0265af4` — `Basic framework` | Added the initial agents, JSON helper, examples, ground truth, and `.gitignore`. |
+| 2026-09-22 | `e4c08ab` — `Added multi-agent code review pipeline with judge loop` | Added the review loop and scraper snippet; Agent A began accepting judge feedback. |
+| 2026-09-23 | `1631e1e` — `Major Commit #1 refer to the README.md` | Reorganized the project, added the shared helper and revision test, and clarified Agent B's false-positive terminology. |
+| 2026-09-27 | `a4df96e` — `Added Snippet #2` | Updated the runner and agent integration for another evaluation snippet. |
 | 2026-09-27 | `d589480` — `Added Snippet #2` | Added `split_001.py` and its ground-truth entry. |
-| 2026-09-27 | `0385cab` — `tested api_error handling` | Improved shared LLM JSON/API error handling and added an API-error test. |
-| 2026-09-29 | `Add feedback verification and stalled-loop detection` | Updated Agent A's prompt to require checking judge feedback against the source code before incorporating it. Updated the review loop to detect when judge scores stop improving across iterations. Added `ground_truth_test_stall.json` to exercise stall detection, which also surfaced the feedback-induced fabrication limitation documented above. |
-| 2026-09-30 | `Add structured per-run logging` | Added `core/logger.py`, capturing run-level and per-iteration detail (agent outputs, retry counts, timestamps) to a JSON file per run. |
-| 2026-09-30 | `Add per-run cost tracking and budget ceiling` | Updated `llm_json.py` to accumulate real token usage across all attempts per call and return it alongside each result. Updated `main.py` to compute running cost per iteration against real Claude Sonnet pricing and stop the loop as `budget_exceeded` once a configured ceiling is crossed. Verified via a forced-revise test with a temporarily lowered ceiling. |
+| 2026-09-27 | `0385cab` — `tested api_error handling` | Added API-error handling and its test. |
+| 2026-09-29 | `37da2f6` — `Added feedback verification and stalled-loop detection` | Added feedback-verification instructions, score-based stall detection, and the test ground truth that exposed feedback-induced fabrication. |
+| 2026-09-29 | `32fa7ad` — `Updated README.md` | Updated project documentation. |
+| 2026-09-30 | `de80ac2` — `Add structured per-run logging with retry counts for both agents` | Added per-run JSON logs with agent outputs and retry counts. |
+| 2026-10-04 | `f69a701` — `Added per-run cost tracking and budget ceiling` | Added token-based cost accounting and a per-run budget ceiling. Budget stopping was tested at that time using a temporary forced-revision test hook; that hook is no longer active. |
+| 2026-10-07 | `1606fde` — `Added FastAPI Wrapper with async start-and-poll jobs` | Added the FastAPI demo with background review jobs and polling. |
+| 2026-11-19 | `f8fdab0` — `Added additional test snippets` | Expanded the corpus with synthetic mutants and clean cases. |
+| 2026-11-19 | `0437678` — `Added loop patches and run_benchmark` | Added the repeated, resumable benchmark runner. |
+| 2026-11-30 | `a43d2f9` — `Add benchmark scoring and analysis pipeline` | Added blind scoring, report inspection, aggregate analysis, benchmark outputs, and scorer spot-check data. |
 
 ## Notes
 
